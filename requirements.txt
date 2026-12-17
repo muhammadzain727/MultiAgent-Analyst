@@ -9,3 +9,7 @@ python-dotenv
 matplotlib
 pydantic
 openai
+fastapi
+uvicorn
+fastmcp
+sqlglot

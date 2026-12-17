@@ -152,6 +152,8 @@ activemq-data/
 # Environments
 .env
 .envrc
+database_schema.json
+reports/chart_*.png
 .venv
 env/
 venv/
