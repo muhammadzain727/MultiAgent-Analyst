@@ -277,3 +277,4 @@ def run_sql(query: str) -> dict[str, Any]:
 
 if __name__ == "__main__":
     mcp.run()
+# ....
