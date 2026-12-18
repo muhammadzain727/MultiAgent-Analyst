@@ -13,3 +13,4 @@ fastapi
 uvicorn
 fastmcp
 sqlglot
+redis
