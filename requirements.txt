@@ -7,7 +7,7 @@ alembic
 psycopg2-binary
 pandas
 python-dotenv
-matplotlib
+plotly
 pydantic
 openai
 fastapi

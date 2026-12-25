@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from sqlalchemy.engine import URL
 
-from mcp_servers import ecommerce_server
+from integrations.mcp import ecommerce_server
 
 
 class SchemaCacheTests(unittest.TestCase):

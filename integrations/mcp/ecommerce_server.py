@@ -15,11 +15,12 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import SQLAlchemyError
 from sqlglot import exp
 
+from domain.business_catalog import BUSINESS_CATALOG
 from database.connection import get_engine
 
 logger = logging.getLogger(__name__)
 mcp = FastMCP("MyFashionHub")
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_CACHE_VERSION = 1
 SCHEMA_CACHE_TTL = timedelta(hours=24)
 MAX_RESULT_ROWS = 500
@@ -247,8 +248,11 @@ def _get_database_schema(refresh: bool = False) -> dict[str, Any]:
 
 @mcp.tool()
 def get_database_schema(refresh: bool = False) -> dict[str, Any]:
-    """Return this database's cached schema, refreshing it when needed."""
-    return _get_database_schema(refresh)
+    """Return schema metadata and approved business definitions."""
+    return {
+        **_get_database_schema(refresh),
+        "business_catalog": BUSINESS_CATALOG,
+    }
 
 
 @mcp.tool()

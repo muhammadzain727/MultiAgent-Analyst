@@ -164,7 +164,7 @@ class PostgresMemory:
         if self.engine is not None:
             return
         alembic_config = Config(
-            str(Path(__file__).resolve().parent.parent / "alembic.ini")
+            str(Path(__file__).resolve().parents[2] / "alembic.ini")
         )
         head_revision = ScriptDirectory.from_config(alembic_config).get_current_head()
         engine = self._create_engine()

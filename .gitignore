@@ -155,6 +155,7 @@ activemq-data/
 database_schema.json
 database_schema_*.json
 reports/chart_*.png
+reports/chart_*.html
 .venv
 env/
 venv/

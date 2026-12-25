@@ -9,7 +9,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, select
 
-from memory.postgres_memory import (
+from analytics_ai.memory.postgres_memory import (
     MemoryStoreError,
     PostgresMemory,
     memories,

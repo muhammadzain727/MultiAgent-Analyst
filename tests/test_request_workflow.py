@@ -2,8 +2,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from agents.analyst_agent import AnalysisPlan
-from main import AnswerResponse, AskRequest, ClarificationResponse, ask
+from analytics_ai.agents.analyst_agent import AnalysisPlan, ChartSpec
+from app.api.router import ask
+from app.api.schemas import AnswerResponse, AskRequest, ClarificationResponse
 
 
 class FakeRedisMemory:
@@ -54,9 +55,11 @@ class AskWorkflowTests(unittest.IsolatedAsyncioTestCase):
         redis_memory = FakeRedisMemory()
         request = FakeRequest(redis_memory)
         plan = AnalysisPlan(
+            metric="order count",
+            metric_definition="Count distinct orders.order_id.",
+            data_request="Count orders.",
             needs_clarification=False,
             clarification_question="",
-            data_request="Count orders.",
         )
         query_results = {
             "columns": ["order_count"],
@@ -65,20 +68,20 @@ class AskWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch(
-                "main.analyst_agent.interpret_question",
+                "app.services.analytics_workflow.analyst_agent.interpret_question",
                 new=AsyncMock(return_value=plan),
             ),
             patch(
-                "main.database_agent",
+                "app.services.analytics_workflow.database_agent",
                 new=AsyncMock(return_value=query_results),
             ) as database_agent,
             patch(
-                "main.analyst_agent.write_report",
+                "app.services.analytics_workflow.analyst_agent.write_report",
                 new=AsyncMock(return_value="There were four orders."),
             ),
             patch(
-                "main.analyst_agent.render_chart",
-            ) as render_chart,
+                "app.services.analytics_workflow.analyst_agent.render_report_html",
+            ) as render_report_html,
         ):
             response = await ask(
                 request,
@@ -90,8 +93,8 @@ class AskWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.results, query_results)
         self.assertIsNone(response.chart_url)
         self.assertEqual(response.long_term_memory_status, "disabled")
-        database_agent.assert_awaited_once_with("Count orders.")
-        render_chart.assert_not_called()
+        database_agent.assert_awaited_once_with(plan.model_dump(mode="json"))
+        render_report_html.assert_not_called()
 
     async def test_clarification_resumes_original_question_and_chart_request(self) -> None:
         redis_memory = FakeRedisMemory()
@@ -103,19 +106,29 @@ class AskWorkflowTests(unittest.IsolatedAsyncioTestCase):
             needs_clarification=True,
             clarification_question="By units or by revenue?",
             data_request="",
+            unresolved_ambiguities=["The meaning of 'sold the most' is unclear."],
+        )
+        resolved_plan = AnalysisPlan(
+            metric="revenue",
+            metric_definition="Sum order_items.line_revenue as stored.",
+            dimensions=["product"],
+            date_range="last month",
+            data_request="Rank products by revenue last month.",
+            needs_clarification=False,
+            clarification_question="",
         )
 
         with (
             patch(
-                "main.analyst_agent.interpret_question",
+                "app.services.analytics_workflow.analyst_agent.interpret_question",
                 new=AsyncMock(return_value=clarification_plan),
-            ),
+            ) as interpret_question,
             patch(
-                "main.analyst_agent.resolve_clarification",
-                new=AsyncMock(return_value="Rank products by revenue last month."),
+                "app.services.analytics_workflow.analyst_agent.resolve_clarification",
+                new=AsyncMock(return_value=resolved_plan),
             ) as resolve_clarification,
             patch(
-                "main.database_agent",
+                "app.services.analytics_workflow.database_agent",
                 new=AsyncMock(
                     return_value={
                         "columns": ["product", "revenue"],
@@ -124,10 +137,26 @@ class AskWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ) as database_agent,
             patch(
-                "main.analyst_agent.write_report",
+                "app.services.analytics_workflow.analyst_agent.write_report",
                 new=AsyncMock(return_value="Coat had the highest revenue."),
             ),
-            patch("main.analyst_agent.render_chart", return_value=True),
+            patch(
+                "app.services.analytics_workflow.analyst_agent.create_chart_specs",
+                new=AsyncMock(
+                    return_value=[
+                        ChartSpec(
+                            chart_type="bar",
+                            x_column="product",
+                            y_column="revenue",
+                            title="Revenue by product",
+                        )
+                    ]
+                ),
+            ) as create_chart_specs,
+            patch(
+                "app.services.analytics_workflow.analyst_agent.render_report_html",
+                return_value=True,
+            ),
         ):
             clarification = await ask(
                 request,
@@ -135,6 +164,11 @@ class AskWorkflowTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsInstance(clarification, ClarificationResponse)
             database_agent.assert_not_awaited()
+            interpret_question.assert_awaited_once()
+            self.assertIn(
+                "metrics",
+                interpret_question.await_args.kwargs["business_context"],
+            )
 
             answer = await ask(
                 request,
@@ -146,7 +180,12 @@ class AskWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsInstance(answer, AnswerResponse)
         self.assertEqual(answer.report, "Coat had the highest revenue.")
-        self.assertTrue(answer.chart_url.endswith(".png"))
+        self.assertTrue(answer.chart_url.endswith(".html"))
+        create_chart_specs.assert_awaited_once()
+        self.assertEqual(
+            create_chart_specs.await_args.kwargs["max_charts"],
+            1,
+        )
         resolve_clarification.assert_awaited_once()
         self.assertEqual(
             resolve_clarification.await_args.kwargs["original_question"],
@@ -156,9 +195,138 @@ class AskWorkflowTests(unittest.IsolatedAsyncioTestCase):
             resolve_clarification.await_args.kwargs["clarification"],
             "By revenue",
         )
-        database_agent.assert_awaited_once_with(
-            "Rank products by revenue last month."
+        database_agent.assert_awaited_once_with(resolved_plan.model_dump(mode="json"))
+
+    async def test_unspecified_report_format_is_clarified_before_database_query(
+        self,
+    ) -> None:
+        redis_memory = FakeRedisMemory()
+        request = FakeRequest(redis_memory)
+        plan = AnalysisPlan(
+            metric="revenue",
+            metric_definition="Sum order_items.line_revenue.",
+            dimensions=["category"],
+            data_request="Return revenue by category.",
+            needs_clarification=False,
+            clarification_question="",
         )
+        query_results = {
+            "columns": ["category", "revenue"],
+            "rows": [{"category": "Coats", "revenue": 125.0}],
+        }
+        charts = [
+            ChartSpec(
+                chart_type="bar",
+                x_column="category",
+                y_column="revenue",
+                title="Revenue by category",
+            ),
+            ChartSpec(
+                chart_type="line",
+                x_column="category",
+                y_column="revenue",
+                title="Revenue by category over time",
+            ),
+        ]
+
+        with (
+            patch(
+                "app.services.analytics_workflow.analyst_agent.interpret_question",
+                new=AsyncMock(return_value=plan),
+            ),
+            patch(
+                "app.services.analytics_workflow.database_agent",
+                new=AsyncMock(return_value=query_results),
+            ) as database_agent,
+            patch(
+                "app.services.analytics_workflow.analyst_agent.write_report",
+                new=AsyncMock(return_value="Revenue was highest for coats."),
+            ) as write_report,
+            patch(
+                "app.services.analytics_workflow.analyst_agent.create_chart_specs",
+                new=AsyncMock(return_value=charts),
+            ) as create_chart_specs,
+            patch(
+                "app.services.analytics_workflow.analyst_agent.render_report_html",
+                return_value=True,
+            ),
+        ):
+            clarification = await ask(
+                request,
+                AskRequest(question="Prepare a report of revenue by category."),
+            )
+            self.assertIsInstance(clarification, ClarificationResponse)
+            database_agent.assert_not_awaited()
+            self.assertIn("multiple relevant charts", clarification.question)
+
+            response = await ask(
+                request,
+                AskRequest(
+                    question="2",
+                    conversation_id=clarification.conversation_id,
+                ),
+            )
+
+        self.assertIsInstance(response, AnswerResponse)
+        self.assertEqual(response.report, "Revenue was highest for coats.")
+        self.assertTrue(response.chart_url.endswith(".html"))
+        database_agent.assert_awaited_once_with(plan.model_dump(mode="json"))
+        self.assertEqual(
+            write_report.await_args.kwargs["report_format"],
+            "detailed_multiple_charts",
+        )
+        self.assertEqual(create_chart_specs.await_args.kwargs["max_charts"], 4)
+
+    async def test_text_only_report_does_not_plan_or_render_charts(self) -> None:
+        redis_memory = FakeRedisMemory()
+        request = FakeRequest(redis_memory)
+        plan = AnalysisPlan(
+            metric="revenue",
+            metric_definition="Sum order_items.line_revenue.",
+            data_request="Return total revenue.",
+            needs_clarification=False,
+            clarification_question="",
+        )
+
+        with (
+            patch(
+                "app.services.analytics_workflow.analyst_agent.interpret_question",
+                new=AsyncMock(return_value=plan),
+            ),
+            patch(
+                "app.services.analytics_workflow.database_agent",
+                new=AsyncMock(
+                    return_value={
+                        "columns": ["revenue"],
+                        "rows": [{"revenue": 125.0}],
+                    }
+                ),
+            ),
+            patch(
+                "app.services.analytics_workflow.analyst_agent.write_report",
+                new=AsyncMock(return_value="Revenue was 125."),
+            ) as write_report,
+            patch(
+                "app.services.analytics_workflow.analyst_agent.create_chart_specs",
+                new=AsyncMock(),
+            ) as create_chart_specs,
+            patch(
+                "app.services.analytics_workflow.analyst_agent.render_report_html"
+            ) as render_report_html,
+        ):
+            response = await ask(
+                request,
+                AskRequest(question="Give me a text-only report of revenue."),
+            )
+
+        self.assertIsInstance(response, AnswerResponse)
+        self.assertIsNone(response.chart_url)
+        self.assertEqual(
+            write_report.await_args.kwargs["report_format"],
+            "text_only",
+        )
+        create_chart_specs.assert_not_awaited()
+        render_report_html.assert_not_called()
 
 
 if __name__ == "__main__":
