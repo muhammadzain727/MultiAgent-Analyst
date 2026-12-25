@@ -1,27 +1,73 @@
+import hashlib
 import json
 import logging
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import sqlglot
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from sqlalchemy import text
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import SQLAlchemyError
 from sqlglot import exp
 
+from domain.business_catalog import BUSINESS_CATALOG
 from database.connection import get_engine
 
 logger = logging.getLogger(__name__)
 mcp = FastMCP("MyFashionHub")
-SCHEMA_PATH = Path(__file__).resolve().parents[1] / "database_schema.json"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SCHEMA_CACHE_VERSION = 1
+SCHEMA_CACHE_TTL = timedelta(hours=24)
 MAX_RESULT_ROWS = 500
 
 
-def _is_schema_valid(schema: Any) -> bool:
+def _source_fingerprint(url: URL) -> str:
+    identity = {
+        "driver": url.drivername,
+        "host": url.host,
+        "port": url.port,
+        "database": url.database,
+        "username": url.username,
+    }
+    encoded_identity = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded_identity.encode("utf-8")).hexdigest()
+
+
+def _schema_cache_path(fingerprint: str) -> Path:
+    return PROJECT_ROOT / f"database_schema_{fingerprint}.json"
+
+
+def _is_schema_valid(schema: Any, fingerprint: str) -> bool:
+    if (
+        not isinstance(schema, dict)
+        or schema.get("cache_version") != SCHEMA_CACHE_VERSION
+        or schema.get("source_fingerprint") != fingerprint
+        or schema.get("dialect") != "postgresql"
+    ):
+        return False
+
+    generated_at = schema.get("generated_at")
+    if not isinstance(generated_at, str):
+        return False
+    try:
+        cache_time = datetime.fromisoformat(generated_at)
+    except ValueError:
+        return False
+    if cache_time.tzinfo is None:
+        return False
+    cache_age = datetime.now(timezone.utc) - cache_time.astimezone(timezone.utc)
+    if cache_age < timedelta(0) or cache_age > SCHEMA_CACHE_TTL:
+        return False
+
+    return _is_schema_payload_valid(schema)
+
+
+def _is_schema_payload_valid(schema: Any) -> bool:
     if not isinstance(schema, dict) or schema.get("dialect") != "postgresql":
         return False
     tables = schema.get("tables")
@@ -42,23 +88,44 @@ def _is_schema_valid(schema: Any) -> bool:
     ) and bool(tables)
 
 
-def _load_schema_cache() -> dict[str, Any] | None:
-    if not SCHEMA_PATH.is_file():
+def _load_schema_cache(
+    cache_path: Path, fingerprint: str
+) -> dict[str, Any] | None:
+    if not cache_path.is_file():
         return None
 
     try:
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        schema = json.loads(cache_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         logger.warning("Ignoring unreadable schema cache (%s).", type(error).__name__)
         return None
 
-    if not _is_schema_valid(schema):
-        logger.warning("Ignoring schema cache with an invalid structure.")
+    if not _is_schema_valid(schema, fingerprint):
+        logger.warning("Ignoring schema cache with an invalid or expired structure.")
         return None
     return schema
 
 
-def _read_schema_from_database() -> dict[str, Any]:
+def _write_schema_cache(
+    cache_path: Path, fingerprint: str, schema: dict[str, Any]
+) -> None:
+    cache = {
+        "cache_version": SCHEMA_CACHE_VERSION,
+        "source_fingerprint": fingerprint,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        **schema,
+    }
+    temporary_path = cache_path.with_name(
+        f"{cache_path.stem}.{uuid4().hex}.tmp"
+    )
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    temporary_path.replace(cache_path)
+
+
+def _read_schema_from_database(
+    cache_path: Path, fingerprint: str
+) -> dict[str, Any]:
     engine = get_engine()
     column_query = text(
         """
@@ -158,23 +225,34 @@ def _read_schema_from_database() -> dict[str, Any]:
             )
 
     schema = {"dialect": "postgresql", "tables": list(tables_by_key.values())}
-    if not _is_schema_valid(schema):
+    if not _is_schema_payload_valid(schema):
         raise ToolError("PostgreSQL returned no usable table and column metadata.")
 
     try:
-        temporary_path = SCHEMA_PATH.with_suffix(".json.tmp")
-        temporary_path.write_text(json.dumps(schema, indent=2), encoding="utf-8")
-        temporary_path.replace(SCHEMA_PATH)
+        _write_schema_cache(cache_path, fingerprint, schema)
     except OSError:
-        raise ToolError("Could not save database_schema.json locally.") from None
+        raise ToolError("Could not save the database schema cache locally.") from None
 
     return schema
 
 
+def _get_database_schema(refresh: bool = False) -> dict[str, Any]:
+    engine = get_engine()
+    fingerprint = _source_fingerprint(engine.url)
+    cache_path = _schema_cache_path(fingerprint)
+    cache = None if refresh else _load_schema_cache(cache_path, fingerprint)
+    if cache is not None:
+        return {"dialect": cache["dialect"], "tables": cache["tables"]}
+    return _read_schema_from_database(cache_path, fingerprint)
+
+
 @mcp.tool()
-def get_database_schema() -> dict[str, Any]:
-    """Return cached table metadata or inspect PostgreSQL and create the local cache."""
-    return _load_schema_cache() or _read_schema_from_database()
+def get_database_schema(refresh: bool = False) -> dict[str, Any]:
+    """Return schema metadata and approved business definitions."""
+    return {
+        **_get_database_schema(refresh),
+        "business_catalog": BUSINESS_CATALOG,
+    }
 
 
 @mcp.tool()
@@ -238,7 +316,7 @@ def _json_value(value: Any) -> Any:
 @mcp.tool()
 def run_sql(query: str) -> dict[str, Any]:
     """Execute one schema-checked SELECT in a read-only PostgreSQL transaction."""
-    schema = _load_schema_cache() or _read_schema_from_database()
+    schema = _get_database_schema()
     validated_query = _validate_query(query, schema)
     limited_query = (
         f"SELECT * FROM ({validated_query}) AS _mcp_result LIMIT {MAX_RESULT_ROWS}"
@@ -277,3 +355,4 @@ def run_sql(query: str) -> dict[str, Any]:
 
 if __name__ == "__main__":
     mcp.run()
+# ....

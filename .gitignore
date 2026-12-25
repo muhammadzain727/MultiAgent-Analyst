@@ -153,7 +153,9 @@ activemq-data/
 .env
 .envrc
 database_schema.json
+database_schema_*.json
 reports/chart_*.png
+reports/chart_*.html
 .venv
 env/
 venv/
@@ -223,3 +225,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+#Extras
+copilot-readme/
