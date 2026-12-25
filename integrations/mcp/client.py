@@ -5,13 +5,13 @@ from typing import Any
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def create_client() -> Client:
     transport = StdioTransport(
         command=sys.executable,
-        args=["-m", "mcp_servers.ecommerce_server"],
+        args=["-m", "integrations.mcp.ecommerce_server"],
         cwd=str(PROJECT_ROOT),
     )
     return Client(transport)
