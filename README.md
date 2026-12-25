@@ -57,82 +57,179 @@ accepted memory summaries are persisted, not raw query-result rows.
 
 ## Architecture
 
-The API coordinates **two AI agents**. The MCP server is a tool provider, not a
-third agent. The FastMCP client starts the project MCP server as a local stdio
-subprocess when it needs a tool.
+### Agents and runtime components
+
+The live `POST /ask` workflow coordinates **two AI agents**:
+
+- **Analyst Agent** interprets the user's question, asks for clarification when
+  needed, detects chart intent, writes a result-grounded report, and may extract
+  durable memory candidates. Its model calls return structured plans,
+  clarification rewrites, reports, or memory candidates.
+- **Database Agent** turns the Analyst Agent's clear data request into one
+  PostgreSQL `SELECT`, using schema metadata supplied by the MCP server. It can
+  make one correction attempt if query execution fails. Its model returns a
+  structured SQL proposal; it does not execute SQL directly.
+
+The **MCP server is a tool provider, not an agent**. It exposes schema and
+read-only SQL tools, plus a small `get_products` demo tool. The Database Agent
+uses `get_database_schema` and `run_sql`. For each tool call, the FastMCP client
+starts the MCP server as a local stdio subprocess. Although `graph/` and
+`states/` contain legacy workflow-related code, the running `/ask` request is
+coordinated directly by `main.py`; there is no separate Requirement Agent or
+Query Agent in the current request path.
+
+At startup, FastAPI checks that Redis is reachable and that the separate
+agent-memory PostgreSQL database is reachable and migrated to the current
+Alembic head. The analytics database is contacted later, when the MCP server
+needs schema metadata or executes a query.
 
 ```mermaid
 flowchart LR
     U[User / Swagger] -->|POST /ask| API[FastAPI coordinator]
-    API --> R[(Redis short-term memory)]
-    API --> L[(PostgreSQL long-term memory)]
+    API <-->|messages, session context| R[(Redis: short-term memory)]
+    API -->|retrieve/save when user_id exists| L[(Agent-memory PostgreSQL)]
     API --> A[Analyst Agent]
-    A -->|needs clarification| API
-    API -->|question and conversation_id| U
-    U -->|clarification and conversation_id| API
-    API --> A
-    A -->|clear data request| D[Database Agent]
-    D -->|FastMCP client / stdio| M[MCP server]
-    M -->|read schema metadata| C[(per-database schema cache)]
-    M -->|read-only SELECT| P[(PostgreSQL)]
-    P --> M
+    A -->|clarification or clear data request| API
+    API -->|data request| D[Database Agent]
+    D <-->|tool calls| C[FastMCP client]
+    C <-->|local stdio subprocess| M[MCP server]
+    M <-->|schema metadata| S[(Local per-database schema cache)]
+    M -->|schema lookup on cache miss/refresh| P[(Analytics PostgreSQL)]
+    M -->|validated read-only SELECT| P
+    P -->|columns and rows| M
     M --> D
-    D --> A
-    A -->|report and optional chart| API
+    D -->|columns and rows| A
+    A -->|report text| API
+    API -->|optional PNG chart| G[reports/]
     API -->|JSON response and optional chart_url| U
-    L -->|user preferences, facts, experiences| A
+    L -->|up to 20 saved memories| API
 ```
 
-### Request lifecycle
+### Detailed request: input to output
 
-1. Send a question to `POST /ask` without a `conversation_id`.
-2. The Analyst Agent identifies whether a material ambiguity needs clarification.
-   If so, FastAPI stores the original question, follow-up, and chart preference
-   in Redis with a TTL and returns `status: "needs_clarification"`. No analytics
-   database tools are called at this stage.
-3. Send the clarification to the same endpoint with the returned
-   `conversation_id`. An unknown or expired ID receives HTTP 404.
-4. Redis restores the session context and recent messages. If a `user_id` was
-   supplied, FastAPI retrieves up to 20 of that user's long-term memories from
-   PostgreSQL, ordered by importance and most recent update. The Analyst Agent
-   combines the original question and clarification into a clear data request.
-5. The MCP server reuses a valid local schema cache, or reads PostgreSQL
-   `information_schema` and saves a new cache. It does not scan table contents
-   to infer the schema.
-6. The Database Agent generates SQL from the data request and schema. The MCP
-   server validates the query, runs it in a read-only transaction, and returns
-   `columns` and `rows`.
-7. If SQL execution fails, the Database Agent makes at most one correction
-   attempt. A second failure becomes an error response.
-8. The Analyst Agent writes a short report grounded in the results. If a chart
-   was requested and the returned rows include a usable category and numeric
-   value, it renders a PNG in `reports/` and returns a URL for it.
-9. Redis stores the recent user/assistant messages and refreshes the session
-   TTL. For requests with a `user_id`, the Analyst Agent extracts durable
-   memory candidates from the question and report; PostgreSQL validates,
-   de-duplicates, and upserts accepted memories.
+1. **Startup checks.** FastAPI pings Redis and checks connectivity and migration
+   status for the agent-memory PostgreSQL database. Startup does not create
+   tables automatically. The analytics database is not queried at this stage.
+2. **Request validation.** The API accepts a non-empty `question`, an optional
+   32-character hexadecimal `conversation_id`, and an optional `user_id`.
+3. **Create or resume a conversation.**
+   - For a new request, FastAPI creates a random `conversation_id`, saves the
+     user message in Redis, and creates session context.
+   - For a follow-up, FastAPI loads the Redis context. Missing/expired context,
+     or a supplied `user_id` that conflicts with the ID already associated with
+     the session, returns HTTP 404. The follow-up message is appended to Redis.
+4. **Load relevant memory.** FastAPI reads recent messages and, only when
+   `user_id` is present, retrieves up to 20 saved memories for that user from
+   the agent-memory database. Memories are ordered by importance and update
+   time. If no `user_id` is available, long-term-memory retrieval and saving
+   are skipped.
+5. **Interpret the question.** The Analyst Agent receives the question, recent
+   messages, and retrieved memories. It returns a structured plan: either a
+   focused clarification question or a clear data request. For example, an
+   unspecified “sold the most” question is treated as ambiguous between units
+   and revenue.
+6. **Pause for human clarification when needed.** FastAPI stores the original
+   question, pending clarification, chart intent, and user context in Redis,
+   then returns `status: "needs_clarification"` and the `conversation_id`.
+   No analytics query is run yet. The user submits the answer to `/ask` with
+   that same ID; the Analyst Agent combines it with the original question and
+   preserves the original filters and chart request.
+7. **Detect chart intent.** The original question is checked for words such as
+   `chart`, `plot`, `graph`, or `visualize`. `line`/`trend` selects a line
+   chart, `pie`/`donut` selects a pie chart, and other chart requests select a
+   bar chart. Without chart intent, no chart is generated.
+8. **Request schema from MCP.** The Database Agent calls `get_database_schema`
+   through the FastMCP client. The MCP server computes a fingerprint from the
+   analytics database driver, host, port, database name, and username. It
+   reuses a matching, valid local JSON cache or reads PostgreSQL
+   `information_schema` for schemas, tables, columns, types, nullability,
+   primary keys, and declared foreign keys. Schema cache entries expire after
+   24 hours; this reads metadata, not table contents.
+9. **Generate SQL.** The Database Agent sends the clear data request and schema
+   metadata to its language model and requests one structured PostgreSQL
+   `SELECT`. It does not ask the Analyst Agent to write SQL.
+10. **Validate and execute SQL.** The MCP server parses the proposal as
+    PostgreSQL SQL, requires exactly one `SELECT`, and rejects table references
+    absent from the cached schema. It wraps the query with a 500-row maximum,
+    runs it in a read-only PostgreSQL transaction, and converts returned values
+    into JSON-compatible values. The result has `columns` and `rows`.
+11. **Correct a failed query once.** If MCP reports a tool/query error, the
+    Database Agent asks its language model to correct the prior SQL using the
+    schema and error, then retries once. A second failure becomes an API error;
+    the app does not silently return an empty success result for query errors.
+12. **Write the report.** The Analyst Agent receives the original question,
+    clarifications, relevant memories, result columns, and rows. It returns a
+    short plain-text report grounded in those rows. If `rows` is empty, the
+    app reports that no rows matched without asking the report model to invent
+    an explanation. Result rows are sent to the Analyst Agent's report prompt.
+13. **Render an optional chart.** When requested, the app uses the first
+    non-numeric result column with a value as the category and the first
+    numeric column as the chart values. It supports bar, line, and pie PNGs.
+    A usable category and numeric column are required; empty or unsuitable
+    results produce no chart URL. Generated images are saved under `reports/`
+    and served from `/charts/{chart_name}`.
+14. **Save durable memories, when enabled.** With a `user_id`, the Analyst
+    Agent extracts possible durable preferences, facts, or experiences from
+    the original question, clarifications, and report. The PostgreSQL memory
+    layer validates and de-duplicates these candidates before saving them.
+15. **Finish the conversation and respond.** FastAPI stores the assistant
+    report in Redis, clears the pending clarification from the session context,
+    and returns `status: "answered"`, `conversation_id`, `report`, `results`,
+    `long_term_memory_status`, and `chart_url` when a chart was created.
+    Invalid requests return HTTP 422, missing/expired conversations return
+    HTTP 404, unavailable Redis or memory retrieval returns HTTP 503, and
+    agent/query failures return HTTP 502. A failure to extract or save optional
+    long-term memories is reported through `long_term_memory_status` while the
+    completed answer is still returned.
 
 ## Agent memory architecture
 
-Version 02 uses Redis for temporary conversation state and a separate
-PostgreSQL database for selected, durable user memories. The two stores have
-different purposes: Redis keeps conversation continuity; PostgreSQL keeps
-small facts that may help in future conversations.
+Redis and the agent-memory PostgreSQL database are **separate stores** with
+different lifetimes and responsibilities. FastAPI coordinates between them;
+Redis does not automatically copy data into PostgreSQL, and PostgreSQL does not
+store the Redis transcript.
+
+```mermaid
+flowchart LR
+    U[User request] --> API[FastAPI]
+    subgraph Redis[Redis: short-term working memory]
+        RM[Recent user/assistant messages]
+        RC[Conversation context and pending clarification]
+        RI[Expiring active-conversation index]
+    end
+    API <-->|store and load messages| RM
+    API <-->|create and resume session| RC
+    API -->|update index when user_id exists| RI
+    API -->|retrieve if user_id exists| PG[(Agent-memory PostgreSQL)]
+    PG -->|up to 20 relevant memories| API
+    API -->|memory context| A[Analyst Agent]
+    A -->|after answer: candidate summaries| API
+    API -->|validate, de-duplicate, upsert| PG
+    API -->|save final assistant message| RM
+```
 
 ### Short-term memory: Redis
 
-Redis stores:
+Redis is the temporary working context for continuing a conversation. It stores:
 
-- Recent user and assistant messages for each `conversation_id`.
-- Session context, including the original question and any pending
-  clarification.
-- An expiring index of active conversations for a `user_id`.
+- A message list at `agent-memory:v2:session:<conversation_id>:messages`.
+  Each item contains the speaker role, message content, and timestamp. The list
+  is trimmed to the newest `REDIS_MAX_MESSAGES` entries.
+- Session context at
+  `agent-memory:v2:session:<conversation_id>:context`. While a question is
+  waiting for clarification, this includes the original question, pending
+  clarification, chart type, user ID, and prior clarifications. On completion,
+  pending clarification is cleared.
+- An active-conversation sorted set for a user at
+  `agent-memory:v2:user:<sha256(user_id)>:active-sessions`. The user ID is
+  hashed in this Redis key. Expired entries are removed as the index is updated
+  or read.
 
-Each message list is limited to `REDIS_MAX_MESSAGES` (default `20`). Session
-messages, context, and active-session indexes expire after `REDIS_TTL` seconds
-(default `86400`, or 24 hours). This is a bounded working context, not a
-permanent transcript. Redis data can be lost when it expires or if Redis is
-restarted without persistence configured.
+Each message list, context key, and active-session index expires after
+`REDIS_TTL` seconds (default `86400`, or 24 hours). This makes Redis a bounded,
+temporary conversation store, not the permanent transcript or the source of
+long-term preferences. Redis can also lose data if it is restarted without
+persistence enabled.
 
 ### Long-term memory: PostgreSQL
 
@@ -175,18 +272,34 @@ support lookups by user/type/update time, user/importance, and JSONB details.
 Memories per user are capped by `AGENT_MEMORY_MAX_PER_USER` (default `500`),
 keeping the highest-importance and most recently updated entries.
 
-### How the stores work together
+The Analyst Agent is prompted to extract at most 10 durable candidates after an
+answer; it is instructed not to save credentials, secrets, sensitive personal
+information, speculation, or transient facts. The persistence layer accepts
+only `preference`, `fact`, and `experience` entries with non-empty content of
+at most 1,000 characters and importance from 1 to 5. It normalizes whitespace,
+hashes case-folded content, removes duplicates in the candidate batch, and
+upserts by user/type/content hash. A duplicate can update importance and source
+conversation. The per-user cap removes the lowest-ranked, oldest-updated
+memories first.
 
-1. A request is recorded in Redis. If clarification is needed, Redis retains
-   the original request and pending clarification until it expires.
-2. With a stable `user_id`, FastAPI loads up to 20 saved memories from
-   PostgreSQL and supplies them to the Analyst Agent. Without a `user_id`,
-   long-term memory is skipped.
-3. After an answer is produced, the Analyst Agent may extract durable memory
-   candidates from the question, clarifications, and report. The app validates
-   candidates, removes duplicates, and upserts accepted memories in PostgreSQL.
-4. The complete conversation and raw query-result rows are not copied into
-   long-term memory. Redis retains only its bounded, expiring message window.
+### How Redis and PostgreSQL work together
+
+1. Redis records the current conversation and keeps it available for
+   clarification and follow-up requests until its TTL expires.
+2. If the request has a `user_id`, FastAPI separately loads relevant
+   durable memories from PostgreSQL and provides them as context to the Analyst
+   Agent. Redis conversation history and PostgreSQL memories are not merged
+   into one stored object.
+3. After the report is written, the Analyst Agent proposes durable memory
+   summaries. FastAPI passes valid candidates to PostgreSQL for validation,
+   de-duplication, upsert, and per-user retention enforcement.
+4. FastAPI then saves the assistant report to Redis and returns the response.
+   If no `user_id` is available, PostgreSQL memory is skipped while Redis still
+   supports the conversation.
+5. Raw SQL result rows and the complete Redis transcript are not copied into
+   long-term memory. The memory-extraction prompt sees the question,
+   clarifications, and report; the report-writing prompt does see the query
+   result rows.
 
 Use the same `user_id` across requests to associate memories with that user.
 In this prototype, `user_id` is not authenticated, so it must not be treated as
@@ -456,8 +569,11 @@ request.”
 
 - **404** — unknown or expired `conversation_id`, or missing chart.
 - **422** — invalid request body (for example, blank question).
-- **503** — Redis or long-term memory storage is unavailable.
-- **502** — agent, model, database, or MCP operation failed.
+- **503** — Redis is unavailable, or long-term memories could not be retrieved.
+- **502** — question interpretation, report generation, or analytics query
+  failed.
+- A long-term memory extraction/save failure does not discard an otherwise
+  completed answer; check `long_term_memory_status` in the response.
 
 Database error details are intentionally reduced to safe categories rather
 than returning raw PostgreSQL exception text that might disclose environment
