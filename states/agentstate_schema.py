@@ -1,5 +1,6 @@
 from typing import TypedDict
 
+
 class AgentState(TypedDict):
     user_question: str
     Query: str

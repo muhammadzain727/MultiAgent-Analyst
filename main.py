@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import re
 import uuid
 from pathlib import Path
@@ -90,51 +91,61 @@ class AnswerResponse(BaseModel):
     ]
 
 
-@app.post(
-    "/ask",
-    response_model=ClarificationResponse | AnswerResponse,
-    response_model_exclude_none=True,
-)
-async def ask(request: Request, body: AskRequest):
-    question = body.question
-    conversation_id = body.conversation_id
-    is_new_session = conversation_id is None
+@dataclass
+class ConversationContext:
+    conversation_id: str
+    user_id: str | None
+    session: dict[str, Any]
+    recent_messages: list[dict[str, Any]]
+    memories: list[dict[str, Any]]
+
+
+@dataclass
+class PreparedRequest:
+    original_question: str
+    data_request: str
+    clarifications: list[dict[str, str]]
+    chart_type: analyst_agent.ChartType
+
+
+async def _load_conversation_context(
+    request: Request, body: AskRequest
+) -> ConversationContext:
     short_term_memory: RedisMemory = request.app.state.short_term_memory
     long_term_memory: PostgresMemory = request.app.state.long_term_memory
+    conversation_id = body.conversation_id
+
     try:
-        if not is_new_session:
-            assert conversation_id is not None
-            session_context = await short_term_memory.get_session_context(
-                conversation_id
+        if conversation_id is None:
+            conversation_id = uuid.uuid4().hex
+            user_id = body.user_id
+            session = {
+                "user_id": user_id,
+                "pending_clarification": None,
+            }
+            await short_term_memory.add_message(
+                conversation_id, "user", body.question, user_id
             )
+            await short_term_memory.save_session_context(
+                conversation_id, session, user_id
+            )
+        else:
+            session = await short_term_memory.get_session_context(conversation_id)
             if (
-                session_context is None
+                session is None
                 or (
                     body.user_id
-                    and session_context.get("user_id")
-                    and body.user_id != session_context["user_id"]
+                    and session.get("user_id")
+                    and body.user_id != session["user_id"]
                 )
             ):
                 raise HTTPException(
                     status_code=404,
                     detail="Unknown or expired conversation_id.",
                 )
-            user_id = body.user_id or session_context.get("user_id")
+            user_id = body.user_id or session.get("user_id")
             await short_term_memory.add_message(
-                conversation_id, "user", question, user_id
-            )
-        else:
-            conversation_id = uuid.uuid4().hex
-            user_id = body.user_id
-            session_context = {
-                "user_id": user_id,
-                "pending_clarification": None,
-            }
-            await short_term_memory.add_message(
-                conversation_id, "user", question, user_id
-            )
-            await short_term_memory.save_session_context(
-                conversation_id, session_context, user_id
+                conversation_id, "user", body.question, user_id
             )
         recent_messages = await short_term_memory.get_messages(conversation_id)
     except RedisError:
@@ -144,7 +155,7 @@ async def ask(request: Request, body: AskRequest):
         ) from None
 
     try:
-        memory_context = (
+        memories = (
             await run_in_threadpool(long_term_memory.get_memories, user_id)
             if user_id
             else []
@@ -155,39 +166,50 @@ async def ask(request: Request, body: AskRequest):
             detail="Long-term memory is unavailable. Check the agent-memory PostgreSQL database.",
         ) from None
 
-    if is_new_session:
-        pending_question = None
-    else:
-        pending_question = session_context.get("pending_clarification")
+    return ConversationContext(
+        conversation_id=conversation_id,
+        user_id=user_id,
+        session=session,
+        recent_messages=recent_messages,
+        memories=memories,
+    )
 
+
+async def _prepare_request(
+    body: AskRequest,
+    context: ConversationContext,
+    short_term_memory: RedisMemory,
+) -> PreparedRequest | ClarificationResponse:
+    pending_question = context.session.get("pending_clarification")
     if pending_question:
         try:
             data_request = await analyst_agent.resolve_clarification(
-                original_question=session_context["original_question"],
+                original_question=context.session["original_question"],
                 pending_question=pending_question,
-                clarification=question,
-                memory_context=memory_context,
-                recent_messages=recent_messages,
+                clarification=body.question,
+                memory_context=context.memories,
+                recent_messages=context.recent_messages,
             )
         except (LangChainException, OpenAIError, ValueError) as error:
             raise HTTPException(
                 status_code=502,
                 detail="The Analyst Agent could not process the clarification.",
             ) from error
-        original_question = session_context["original_question"]
-        clarifications = session_context.get("clarifications", []) + [
-            {"question": pending_question, "answer": question}
+
+        original_question = context.session["original_question"]
+        clarifications = context.session.get("clarifications", []) + [
+            {"question": pending_question, "answer": body.question}
         ]
-        chart_type = session_context.get(
+        chart_type = context.session.get(
             "chart_type", analyst_agent.requested_chart_type(original_question)
         )
     else:
-        original_question = question
+        original_question = body.question
         try:
             plan = await analyst_agent.interpret_question(
-                question,
-                memory_context=memory_context,
-                recent_messages=recent_messages,
+                body.question,
+                memory_context=context.memories,
+                recent_messages=context.recent_messages,
             )
         except (LangChainException, OpenAIError, ValueError) as error:
             raise HTTPException(
@@ -204,7 +226,7 @@ async def ask(request: Request, body: AskRequest):
                 )
             chart_type = analyst_agent.requested_chart_type(original_question)
             clarification_context = {
-                "user_id": user_id,
+                "user_id": context.user_id,
                 "original_question": original_question,
                 "pending_clarification": clarification_question,
                 "clarifications": [],
@@ -212,13 +234,15 @@ async def ask(request: Request, body: AskRequest):
             }
             try:
                 await short_term_memory.add_message(
-                    conversation_id,
+                    context.conversation_id,
                     "assistant",
                     clarification_question,
-                    user_id,
+                    context.user_id,
                 )
                 await short_term_memory.save_session_context(
-                    conversation_id, clarification_context, user_id
+                    context.conversation_id,
+                    clarification_context,
+                    context.user_id,
                 )
             except RedisError:
                 raise HTTPException(
@@ -227,7 +251,7 @@ async def ask(request: Request, body: AskRequest):
                 ) from None
             return ClarificationResponse(
                 status="needs_clarification",
-                conversation_id=conversation_id,
+                conversation_id=context.conversation_id,
                 question=clarification_question,
             )
 
@@ -240,8 +264,17 @@ async def ask(request: Request, body: AskRequest):
         clarifications = []
         chart_type = analyst_agent.requested_chart_type(original_question)
 
+    return PreparedRequest(
+        original_question=original_question,
+        data_request=data_request,
+        clarifications=clarifications,
+        chart_type=chart_type,
+    )
+
+
+async def _run_database_query(data_request: str) -> dict[str, Any]:
     try:
-        results = await database_agent(data_request)
+        return await database_agent(data_request)
     except (
         DatabaseAgentError,
         LangChainException,
@@ -256,13 +289,19 @@ async def ask(request: Request, body: AskRequest):
         )
         raise HTTPException(status_code=502, detail=detail) from error
 
+
+async def _write_answer_report(
+    prepared: PreparedRequest,
+    results: dict[str, Any],
+    memories: list[dict[str, Any]],
+) -> str:
     try:
-        report = await analyst_agent.write_report(
-            original_question=original_question,
-            clarifications=clarifications,
+        return await analyst_agent.write_report(
+            original_question=prepared.original_question,
+            clarifications=prepared.clarifications,
             columns=results["columns"],
             rows=results["rows"],
-            memory_context=memory_context,
+            memory_context=memories,
         )
     except (LangChainException, OpenAIError, ValueError) as error:
         raise HTTPException(
@@ -270,58 +309,79 @@ async def ask(request: Request, body: AskRequest):
             detail="The Analyst Agent could not write the report.",
         ) from error
 
-    chart_url = None
-    if chart_type != "none":
-        chart_path = REPORTS_DIR / f"chart_{conversation_id}.png"
-        chart_created = analyst_agent.render_chart(
-            columns=results["columns"],
-            rows=results["rows"],
-            chart_type=chart_type,
-            output_path=chart_path,
-            title=original_question,
-        )
-        if chart_created:
-            chart_url = str(
-                request.url_for("get_chart", chart_name=chart_path.name)
-            )
-        elif results["rows"]:
-            report += (
-                "\nA chart could not be generated because the results did not "
-                "contain a usable category and numeric value."
-            )
 
-    memory_status: Literal[
-        "saved", "no_new_memories", "disabled", "unavailable"
-    ] = "disabled" if not user_id else "unavailable"
-    if user_id:
-        try:
-            candidates = await analyst_agent.extract_long_term_memories(
-                original_question=original_question,
-                clarifications=clarifications,
-                report=report,
-            )
-            saved_count = await run_in_threadpool(
-                long_term_memory.save_memories,
-                user_id,
-                conversation_id,
-                candidates,
-            )
-            memory_status = "saved" if saved_count else "no_new_memories"
-        except (LangChainException, OpenAIError, MemoryStoreError, ValueError):
-            memory_status = "unavailable"
+def _render_requested_chart(
+    request: Request,
+    context: ConversationContext,
+    prepared: PreparedRequest,
+    results: dict[str, Any],
+) -> tuple[str, str | None]:
+    chart_note = ""
+    chart_url = None
+    if prepared.chart_type == "none":
+        return chart_note, chart_url
+
+    chart_path = REPORTS_DIR / f"chart_{context.conversation_id}.png"
+    chart_created = analyst_agent.render_chart(
+        columns=results["columns"],
+        rows=results["rows"],
+        chart_type=prepared.chart_type,
+        output_path=chart_path,
+        title=prepared.original_question,
+    )
+    if chart_created:
+        chart_url = str(request.url_for("get_chart", chart_name=chart_path.name))
+    elif results["rows"]:
+        chart_note = (
+            "\nA chart could not be generated because the results did not "
+            "contain a usable category and numeric value."
+        )
+    return chart_note, chart_url
+
+
+async def _save_long_term_memories(
+    context: ConversationContext,
+    prepared: PreparedRequest,
+    report: str,
+    long_term_memory: PostgresMemory,
+) -> Literal["saved", "no_new_memories", "disabled", "unavailable"]:
+    if not context.user_id:
+        return "disabled"
 
     try:
+        candidates = await analyst_agent.extract_long_term_memories(
+            original_question=prepared.original_question,
+            clarifications=prepared.clarifications,
+            report=report,
+        )
+        saved_count = await run_in_threadpool(
+            long_term_memory.save_memories,
+            context.user_id,
+            context.conversation_id,
+            candidates,
+        )
+    except (LangChainException, OpenAIError, MemoryStoreError, ValueError):
+        return "unavailable"
+    return "saved" if saved_count else "no_new_memories"
+
+
+async def _save_completed_conversation(
+    short_term_memory: RedisMemory,
+    context: ConversationContext,
+    report: str,
+) -> None:
+    try:
         await short_term_memory.add_message(
-            conversation_id, "assistant", report, user_id
+            context.conversation_id, "assistant", report, context.user_id
         )
         await short_term_memory.save_session_context(
-            conversation_id,
+            context.conversation_id,
             {
-                "user_id": user_id,
+                "user_id": context.user_id,
                 "pending_clarification": None,
                 "clarifications": [],
             },
-            user_id,
+            context.user_id,
         )
     except RedisError:
         raise HTTPException(
@@ -329,9 +389,34 @@ async def ask(request: Request, body: AskRequest):
             detail="Could not update short-term conversation memory in Redis.",
         ) from None
 
+
+@app.post(
+    "/ask",
+    response_model=ClarificationResponse | AnswerResponse,
+    response_model_exclude_none=True,
+)
+async def ask(request: Request, body: AskRequest):
+    context = await _load_conversation_context(request, body)
+    short_term_memory: RedisMemory = request.app.state.short_term_memory
+    long_term_memory: PostgresMemory = request.app.state.long_term_memory
+    prepared = await _prepare_request(body, context, short_term_memory)
+    if isinstance(prepared, ClarificationResponse):
+        return prepared
+
+    results = await _run_database_query(prepared.data_request)
+    report = await _write_answer_report(prepared, results, context.memories)
+    chart_note, chart_url = _render_requested_chart(
+        request, context, prepared, results
+    )
+    report += chart_note
+    memory_status = await _save_long_term_memories(
+        context, prepared, report, long_term_memory
+    )
+    await _save_completed_conversation(short_term_memory, context, report)
+
     return AnswerResponse(
         status="answered",
-        conversation_id=conversation_id,
+        conversation_id=context.conversation_id,
         report=report,
         results=results,
         chart_url=chart_url,

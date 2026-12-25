@@ -2,8 +2,12 @@ import hashlib
 import os
 import re
 import uuid
+from pathlib import Path
 from typing import Any
 
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from dotenv import load_dotenv
 from sqlalchemy import (
     JSON,
@@ -24,6 +28,7 @@ from sqlalchemy import (
     func,
     make_url,
     select,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import Engine, URL
@@ -158,9 +163,17 @@ class PostgresMemory:
     def initialize(self) -> None:
         if self.engine is not None:
             return
+        alembic_config = Config(
+            str(Path(__file__).resolve().parent.parent / "alembic.ini")
+        )
+        head_revision = ScriptDirectory.from_config(alembic_config).get_current_head()
         engine = self._create_engine()
         try:
-            metadata.create_all(engine)
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+                current_revision = MigrationContext.configure(
+                    connection
+                ).get_current_revision()
         except SQLAlchemyError as error:
             engine.dispose()
             original_error = getattr(error, "orig", error)
@@ -193,10 +206,16 @@ class PostgresMemory:
                 )
             else:
                 message = (
-                    "Could not initialize agent-memory tables. Check the PostgreSQL "
-                    "database and the configured user's table-creation permissions."
+                    "Could not connect to or verify the agent-memory database. "
+                    "Check its settings, permissions, and migration status."
                 )
             raise MemoryStoreError(message) from None
+        if current_revision != head_revision:
+            engine.dispose()
+            raise MemoryStoreError(
+                "Agent-memory database migrations are missing or outdated. "
+                "Run `alembic upgrade head` before starting FastAPI."
+            )
         self.engine = engine
 
     def get_memories(self, user_id: str, limit: int = 20) -> list[dict[str, Any]]:

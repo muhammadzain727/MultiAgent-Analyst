@@ -22,8 +22,9 @@ FastAPI's interactive Swagger UI.
   date range and chart request.
 - Read PostgreSQL schema metadata: schemas, tables, columns, data types,
   nullability, primary keys, and declared foreign-key relationships.
-- Cache schema metadata locally in `database_schema.json`; no table rows are
-  copied into the cache.
+- Cache schema metadata locally in a database-specific
+  `database_schema_<fingerprint>.json` file; no table rows are copied into the
+  cache.
 - Generate one SQL query from the clarified data request and cached schema.
 - Reject SQL that does not parse as PostgreSQL, is not a single `SELECT`, or
   references a table outside the cached schema.
@@ -72,7 +73,7 @@ flowchart LR
     API --> A
     A -->|clear data request| D[Database Agent]
     D -->|FastMCP client / stdio| M[MCP server]
-    M -->|read schema metadata| C[(database_schema.json)]
+    M -->|read schema metadata| C[(per-database schema cache)]
     M -->|read-only SELECT| P[(PostgreSQL)]
     P --> M
     M --> D
@@ -137,8 +138,8 @@ restarted without persistence configured.
 
 Long-term memory uses the database configured by `AGENT_MEMORY_DB_*` or
 `AGENT_MEMORY_DATABASE_URL`, separate from the analytics database. The database
-itself must exist before FastAPI starts; at startup, the app creates these two
-tables and their indexes if they are missing:
+itself must exist before FastAPI starts. Run Alembic migrations before starting
+FastAPI to create or update these tables:
 
 #### `agent_memory_users`
 
@@ -205,11 +206,15 @@ mcp_servers/
   ecommerce_server.py            FastMCP schema and read-only query tools
 graph/
   workfow.py                     Compatibility import of the FastAPI app
-database_schema.json             Generated schema cache (not committed)
+database_schema_<fingerprint>.json Per-database schema cache (not committed)
 reports/chart_<id>.png           Generated chart output (not committed)
 memory/
   redis_memory.py                TTL-bound messages, context, active sessions
   postgres_memory.py             Long-term memory schema and data access
+migrations/
+  env.py                         Alembic database configuration
+  versions/                      Versioned agent-memory schema migrations
+alembic.ini                      Alembic project configuration
 docker-compose.yml               Local Redis service
 ```
 
@@ -221,8 +226,8 @@ docker-compose.yml               Local Redis service
   permissions. The app also starts PostgreSQL transactions in read-only mode.
 - An OpenAI API key for the agents' language-model calls.
 - Redis for short-term conversation memory.
-- A separate PostgreSQL database for long-term agent memory. Tables are created
-  automatically at FastAPI startup when the configured database is reachable.
+- A separate PostgreSQL database for long-term agent memory. Alembic migrations
+  create and update its tables before FastAPI starts.
 
 The MCP server reads configuration from its process environment or the
 project's `.env` file. Configure **either** `DATABASE_URL` **or** all of:
@@ -288,16 +293,40 @@ From the project root:
 conda activate hubenv
 python -m pip install -r requirements.txt
 docker compose up -d redis
+alembic upgrade head
 python -m uvicorn main:app --reload
 ```
 
-The configured agent-memory PostgreSQL database must also be running and
-reachable before FastAPI starts. On startup, the app creates the
-`agent_memory_users` and `agent_memories` tables and their indexes if they do
-not already exist. The app does not create the PostgreSQL database itself.
-When PostgreSQL runs in Docker, set `AGENT_MEMORY_DB_PORT` to the host-published
-port. For example, a mapping of `5433:5432` means applications running on
-Windows connect through port `5433`, not the container's internal port `5432`.
+Create the agent-memory PostgreSQL database once in PostgreSQL/pgAdmin; the app
+and Alembic do not create the database itself. The configured database must be
+running and reachable before migrations. If it does not exist, connect pgAdmin's
+Query Tool to the maintenance database (usually `postgres`) and create it once:
+
+```sql
+CREATE DATABASE agent_memory_db OWNER postgres;
+```
+
+Use the database owner role configured for your setup, and do not run this if
+`agent_memory_db` already exists. Then run `alembic upgrade head`; it creates the
+tables in a new database or adopts the existing compatible tables created by
+the previous V02 startup flow without dropping their data. It stops with an
+error if only part of the schema exists or the existing tables are incompatible.
+FastAPI startup only checks the PostgreSQL connection and confirms that the
+database is at the latest migration revision; it does not change the schema.
+When PostgreSQL runs in Docker, set `AGENT_MEMORY_DB_PORT` to the
+host-published port. For example, a mapping of `5433:5432` means applications
+running on Windows connect through port `5433`, not the container's internal
+port `5432`.
+
+To inspect migration state:
+
+```powershell
+alembic current
+alembic history
+```
+
+Back up the database before running migrations against data you need to keep.
+Downgrading the initial migration drops both memory tables and their data.
 
 If PowerShell says the Conda environment is not activated, first select the
 same Conda interpreter in VS Code using **Ctrl+Shift+P → Python: Select
@@ -436,14 +465,44 @@ details.
 
 ## Schema and data handling
 
-- Cache location: `database_schema.json` in the project root.
+- Cache location: a `database_schema_<fingerprint>.json` file in the project
+  root. The fingerprint is derived from the PostgreSQL driver, host, port,
+  database, and username; the password is excluded.
+- Cache files contain a format version, source fingerprint, and UTC generation
+  time. A cache is reused only for its matching connection and for up to 24
+  hours; the next schema request reloads metadata after it expires.
 - The cache contains schema metadata only: no sampled or full table rows and no
   database URL/password.
-- A valid cache is reused. If it is missing, malformed, or invalid, the MCP
-  server re-reads metadata from PostgreSQL when the next schema tool call runs.
-- The cache is not automatically refreshed when database tables change. To
-  force a refresh, stop the API and delete `database_schema.json`; the next
-  database request recreates it.
+- A missing, expired, malformed, or mismatched cache is ignored and rebuilt
+  from the currently configured PostgreSQL database. The MCP schema tool also
+  accepts `refresh: true` to force a refresh.
+- The previous unkeyed `database_schema.json` cache is ignored; the next schema
+  request builds a cache for the configured database.
+- Cache file structure:
+
+  ```json
+  {
+    "cache_version": 1,
+    "source_fingerprint": "<sha256>",
+    "generated_at": "<UTC timestamp>",
+    "dialect": "postgresql",
+    "tables": [
+      {
+        "schema": "public",
+        "name": "orders",
+        "columns": [
+          {
+            "name": "order_id",
+            "type": "integer",
+            "nullable": false,
+            "primary_key": true
+          }
+        ],
+        "foreign_keys": []
+      }
+    ]
+  }
+  ```
 - Query results are limited to 500 rows by the MCP server. The report agent
   receives the returned rows to produce the explanation.
 - Recent messages, pending clarification context, and active-session indexes
@@ -462,8 +521,9 @@ details.
   `no_new_memories`, `disabled` (no `user_id`), or `unavailable` (memory
   extraction/save failed after the report was generated).
 - Redis and PostgreSQL are required dependencies in V02. If either is
-  unreachable or memory tables cannot be created, FastAPI startup fails with a
-  sanitized configuration error.
+  unreachable or the database is not at the latest Alembic revision, FastAPI
+  startup fails with a sanitized configuration error. Run `alembic upgrade head`
+  before starting FastAPI.
 - Charts are generated as local PNG files under `reports/` and served through
   `GET /charts/{chart_name}`.
 
@@ -484,8 +544,10 @@ database analyst or a production memory platform:
 - Long-term retrieval is a bounded per-user importance/recency lookup, not
   semantic/vector search. The schema can be extended with embeddings or a
   dedicated retrieval index later.
-- Memory tables are created with SQLAlchemy `create_all`; there are no versioned
-  database migrations yet.
+- Memory tables are managed by Alembic migrations. The initial migration
+  adopts compatible tables from the previous automatic-creation version; it
+  rejects partial or incompatible existing schemas rather than silently
+  modifying them.
 - One pending clarification is supported per conversation. Redis stores recent
   messages, not a complete durable chat history.
 - SQL correctness depends on the model, schema quality, and user request.
@@ -499,7 +561,8 @@ database analyst or a production memory platform:
   interactive charts.
 - Result data is sent to the configured LLM provider when generating a report.
   Review privacy, retention, and provider policies before using sensitive data.
-- No automated repository test suite is included in this Version 02 change.
+- Focused Alembic migration tests cover a fresh database, adoption of compatible
+  pre-existing tables, and startup refusing to create an unmigrated schema.
 
 ## Production-readiness backlog
 
@@ -510,20 +573,20 @@ Before deploying beyond a trusted local prototype:
 2. Require and verify a dedicated least-privilege PostgreSQL role. Add strict
    SQL allow-listing/policy checks, statement timeouts, resource limits, and
    audit logs.
-3. Add database migrations and a dedicated least-privilege memory-database
-   role; back up and monitor long-term memory.
+3. Use a dedicated least-privilege memory-database role; back up and monitor
+   long-term memory.
 4. Add memory review, correction, export, and deletion controls; define
    consent, retention, user ownership, and recovery behavior.
 5. Add semantic retrieval (embeddings/vector index) only when measured scale
    or relevance requires it, with tenant-aware filtering and evaluation.
 6. Add schema-cache versioning, refresh controls/TTL, schema scoping, and
-   migration handling.
+   stale-cache handling.
 7. Add request limits, rate limiting, concurrency controls, cancellation,
    pagination or export for larger results, and response-size limits.
 8. Add structured logging, metrics, tracing, health checks, and operational
    alerts without logging credentials or sensitive result rows.
-9. Add automated unit, API, MCP, security, and PostgreSQL/Redis integration tests,
-   including model-output validation and failure-path coverage.
+9. Expand automated tests beyond the current focused migration and request-flow
+   coverage to include MCP, security, and PostgreSQL/Redis integration failures.
 10. Review data privacy and LLM-provider settings; decide whether results may be
    sent to the model or whether redaction/on-premises inference is required.
 11. Pin and regularly update dependencies; add deployment configuration,
@@ -532,11 +595,10 @@ Before deploying beyond a trusted local prototype:
 
 ## Current validation
 
-The Version 01 question-answering flow was exercised against PostgreSQL.
-Version 02 Redis message/context/active-session operations and PostgreSQL DDL
-compilation were checked during development. Verify startup, actual memory-table
-creation, and end-to-end memory retrieval with the configured Redis and
-agent-memory PostgreSQL services. The currently configured memory database
-could not be authenticated/selected from this environment, so actual table
-creation remains unverified. External LLM memory extraction should also be
-verified with the operator's own model key and settings.
+Focused tests passed for the clarification/resume and direct-answer request
+flows, plus Alembic migration on fresh and compatible existing schemas using
+temporary SQLite databases. Runtime Python modules compile successfully. These
+checks do not replace integration tests against PostgreSQL and Redis. Verify
+`alembic upgrade head`, API startup, and memory retrieval with the configured
+services. External LLM memory extraction should also be verified with the
+operator's own model key and settings.

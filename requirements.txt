@@ -3,6 +3,7 @@ langchain-openai
 langgraph
 mcp
 sqlalchemy
+alembic
 psycopg2-binary
 pandas
 python-dotenv
