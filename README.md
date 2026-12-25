@@ -119,7 +119,7 @@ flowchart LR
     A -->|written report and chart specs| WF
     WF -->|optional HTML| H["reports/*.html"]
     WF -->|JSON response and optional chart_url| U
-    H -->|GET /charts/{chart_name}| U
+    H -->|GET chart URL| U
     A -->|validated memory candidates| WF
     WF -->|save accepted memories| L
 ```
